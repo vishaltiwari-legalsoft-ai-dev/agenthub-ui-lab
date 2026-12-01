@@ -3443,10 +3443,18 @@ textarea { resize: vertical; line-height: 1.55; }
    inside the note must stay in its sentence. */
 .inbox .srow__t span b { display: inline; font-size: inherit; color: inherit; }
 .inbox .sa { display: flex; align-items: center; gap: var(--s2); flex-wrap: wrap; margin-top: 8px; }
-/* The server's sentence about the Inbox tab's row order. It is a setting row's
-   own note (`.srow__t span`) set apart by a rule in the amber the console uses
-   for "look at this", never the red of a failure: mail is still landing. */
+/* The one notice (`inboxNotice`), drawn where it belongs. In the Sheet row it is
+   the Inbox tab's order: a setting row's own note (`.srow__t span`) set apart by
+   a rule. Under the headline it is a pause or a postponed poll. Amber is the
+   console's "look at this"; info takes the neutral rule and the quieter ink.
+   Never the red of a failure: in none of them is mail lost. */
 .inbox .srow__t .onote { margin-top: var(--s2); padding-left: var(--s3); border-left: 2px solid var(--proxy); }
+.inbox .srow__t .onote.is-info { border-left-color: var(--rule-hard); }
+.inbox .pnote { max-width: 68ch; margin-top: var(--s4); padding-left: var(--s3); border-left: 2px solid var(--proxy); }
+.inbox .pnote p { margin: 0; font-size: 13px; line-height: 1.55; color: var(--fg); }
+.inbox .pnote small { display: block; margin-top: 2px; font-size: 12px; color: var(--fg-2); font-variant-numeric: tabular-nums; }
+.inbox .pnote.is-info { border-left-color: var(--rule-hard); }
+.inbox .pnote.is-info p { color: var(--fg-2); }
 .inbox .sa code { font-family: inherit; font-size: 12px; font-weight: 650; color: var(--fg); word-break: break-all; }
 .inbox a { color: var(--fg); text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; }
 .inbox .facts + a { font-size: 13px; font-weight: 650; }

@@ -16,12 +16,15 @@ import type { HubAgent } from "./model";
 /* ---------------------------------------------------------- the prototype -- */
 
 /** The statement-and-lede pair every panel opens with. `statement` may carry
- *  emphasis, so it is a node rather than a string. */
-export function PageHead({ statement, lede }: { statement: ReactNode; lede: ReactNode }) {
+ *  emphasis, so it is a node rather than a string. `note` is an optional line
+ *  under the lede, inside the head, so the shell's spacing after the head
+ *  still follows the last thing in it. */
+export function PageHead({ statement, lede, note }: { statement: ReactNode; lede: ReactNode; note?: ReactNode }) {
   return (
     <div className="phead">
       <p className="statement">{statement}</p>
       <p className="lede">{lede}</p>
+      {note}
     </div>
   );
 }

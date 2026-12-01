@@ -4476,8 +4476,42 @@ export type InboxSheetCheck =
 /** What the agent did about putting the Inbox tab in newest-first order.
  *  `applied` and `already` mean it is in order; `pending` that the sort has
  *  not been tried yet; `blocked` that it was tried and something in the sheet
- *  is in the way — mail is still written, and `ordering_note` says what. */
-export type InboxSheetOrdering = "applied" | "already" | "pending" | "blocked";
+ *  is in the way — mail is still written, and `ordering_note` says what.
+ *  `filtered` (since 2026-10-19) is a basic filter the reader keeps on the
+ *  tab: a supported way of working, not a fault — the tab is not re-sorted,
+ *  mail is still added at the top, and nothing is retried. */
+export type InboxSheetOrdering = "applied" | "already" | "pending" | "blocked" | "filtered";
+
+/** Google Sheets could not be reached for this account's sheet on several
+ *  polls in a row, so polling waits until `open_until`. `open` is the
+ *  server's answer at `generated_at`; `open_until` is null while closed. */
+export interface InboxSheetBreaker {
+  open: boolean;
+  open_until: string | null;
+  failures: number;
+}
+
+/** GLOBAL — the same for every caller. The AI service refused the agent's
+ *  account, so no inbox is summarised until one probe call succeeds. Every
+ *  key but `open` is null while it is closed, and `open` stays true past
+ *  `open_until` until a probe actually closes it. */
+export interface InboxModelBreaker {
+  open: boolean;
+  open_until: string | null;
+  /** The server's sentence. The panel says its own, calmer one instead. */
+  reason: string | null;
+  since: string | null;
+  /** The provider's HTTP status that opened it. Not shown. */
+  status: number | null;
+}
+
+/** This inbox's polls postponed for want of time in the scheduled run, since
+ *  the last one that completed. `count` is 0 and the rest null once one does. */
+export interface InboxDeferred {
+  at: string | null;
+  reason: string | null;
+  count: number;
+}
 
 /** One account's pipe, whole. Every write below answers with this same
  *  object, so a workspace never has to re-read after acting. */
@@ -4502,9 +4536,17 @@ export interface InboxStatus {
     /** Both optional: a backend from before the rule sends neither key, and
      *  the frontend deploys ahead of the backend. Absent is read as null. */
     ordering?: InboxSheetOrdering | null;
-    /** The backend's own sentence, present when `ordering` is `blocked`. */
+    /** The backend's own sentence, present when `ordering` is `blocked` or
+     *  `filtered`. Only the `blocked` one is shown verbatim. */
     ordering_note?: string | null;
   };
+  /** The three below are optional for the same reason: the frontend deploys
+   *  ahead of the backend, and a backend from before them sends no key.
+   *  Absent is read as "nothing to say". `sheet_breaker` since 2026-10-19,
+   *  `model_breaker` and `deferred` since 2026-12-01. */
+  sheet_breaker?: InboxSheetBreaker | null;
+  model_breaker?: InboxModelBreaker | null;
+  deferred?: InboxDeferred | null;
   /** The first pass over the last 90 days. `total` is null until it is known;
    *  `state` is null for an account that has never connected Gmail (the
    *  backend has no backfill document to read a state from yet). */

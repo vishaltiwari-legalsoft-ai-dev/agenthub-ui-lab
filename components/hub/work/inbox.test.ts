@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { InboxStatus } from "@/lib/api";
 import {
-  disconnectNotice, facts, hasRead, headline, minutesToGo, orderingNotice, readReturn,
-  recheckHelps, sheetCheckSentence, sheetCheckShort, stateOf, stripReturn, trimStop,
+  DEFERRED_TEXT, FILTERED_TEXT, MODEL_PAUSED_TEXT,
+  clockDay, disconnectNotice, facts, hasRead, headline, inboxNotice, minutesToGo, orderingNotice,
+  readReturn, recheckHelps, sheetCheckSentence, sheetCheckShort, stateOf, stripReturn, trimStop,
 } from "./inbox";
 
 /* Every sentence on the workspace follows from the status payload, so these
@@ -392,6 +393,224 @@ describe("orderingNotice", () => {
     const s = blocked(NOTE);
     expect(orderingNotice({ ...s, sheet: { ...s.sheet, check: "not_shared" } })).toBeNull();
     expect(orderingNotice({ ...s, sheet: { ...s.sheet, id: null } })).toBeNull();
+  });
+});
+
+/* --------------------------------------------------------- inboxNotice -- */
+/* Added 2026-12-01 with the backend's model breaker and deferral record. The
+ * page shows at most one notice, in the order model breaker > sheet breaker >
+ * deferred > the Inbox tab's order, never in red, and nothing at all for a
+ * backend that sends none of the fields. Times are built with the local-time
+ * Date constructor, so every expected clock string holds in any zone. */
+
+describe("clockDay", () => {
+  const now = new Date(2026, 10, 30, 15, 30);
+  const at = (day: number, h: number, m: number) => new Date(2026, 10, day, h, m).toISOString();
+
+  it("is the bare clock time today", () => {
+    expect(clockDay(at(30, 9, 5), now)).toBe("09:05");
+    expect(clockDay(at(30, 23, 59), now)).toBe("23:59");
+  });
+
+  it("says yesterday or tomorrow beside the time", () => {
+    expect(clockDay(at(29, 22, 40), now)).toBe("22:40 yesterday");
+    expect(clockDay(new Date(2026, 11, 1, 8, 15).toISOString(), now)).toBe("08:15 tomorrow");
+  });
+
+  it("names the date further away", () => {
+    expect(clockDay(at(26, 14, 5), now)).toBe("14:05 on November 26");
+  });
+
+  it("says nothing about a timestamp it cannot parse", () => {
+    expect(clockDay("not a date", now)).toBe("");
+    expect(clockDay("", now)).toBe("");
+  });
+});
+
+describe("inboxNotice", () => {
+  const LNOW = new Date(2026, 10, 30, 15, 30);
+  const local = (h: number, m: number, day = 30) => new Date(2026, 10, day, h, m).toISOString();
+
+  const MODEL_OPEN = {
+    open: true, open_until: local(15, 45), since: local(9, 5), status: 402,
+    reason: "OpenRouter refused the a12 account: HTTP 402. Every inbox is paused.",
+  };
+  const MODEL_CLOSED = { open: false, open_until: null, reason: null, since: null, status: null };
+  const SHEET_OPEN = { open: true, open_until: local(16, 0), failures: 3 };
+  const SHEET_CLOSED = { open: false, open_until: null, failures: 0 };
+  const DEFERRED_ONE = { at: local(15, 25), reason: "This poll was postponed.", count: 1 };
+  const DEFERRED_NONE = { at: null, reason: null, count: 0 };
+  const sheet = mk().sheet;
+  const FILTERED = { ...sheet, ordering: "filtered" as const, ordering_note: "Filter active on the Inbox tab." };
+  const BLOCKED = { ...sheet, ordering: "blocked" as const, ordering_note: "A merged cell is in the way." };
+
+  /** What a backend from before any of these answers: none of the keys. */
+  const OLD_BODY = JSON.stringify(mk());
+
+  const quiet = (over: Partial<InboxStatus> = {}): InboxStatus => mk({
+    model_breaker: MODEL_CLOSED, sheet_breaker: SHEET_CLOSED, deferred: DEFERRED_NONE, ...over,
+  });
+  const notice = (s: InboxStatus) => inboxNotice(s, LNOW);
+
+  it("model breaker: the pause, amber, under the headline, with when it started", () => {
+    expect(notice(quiet({ model_breaker: MODEL_OPEN }))).toEqual({
+      kind: "model_paused", tone: "attention", place: "pipe",
+      text: "Summaries are paused — the AI service isn't accepting requests right now. Your mail is safe and queued; rows fill in automatically when it's back.",
+      small: "Paused since 09:05",
+    });
+  });
+
+  it("model breaker: a pause from an earlier day names the day", () => {
+    const since = local(22, 40, 29);
+    expect(notice(quiet({ model_breaker: { ...MODEL_OPEN, since } }))?.small).toBe("Paused since 22:40 yesterday");
+    const older = local(14, 5, 26);
+    expect(notice(quiet({ model_breaker: { ...MODEL_OPEN, since: older } }))?.small).toBe("Paused since 14:05 on November 26");
+  });
+
+  it("model breaker: no start time on record drops the small line, not the notice", () => {
+    for (const since of [null, "", "garbage"]) {
+      const n = notice(quiet({ model_breaker: { ...MODEL_OPEN, since } }));
+      expect(n?.kind).toBe("model_paused");
+      expect(n?.small).toBeNull();
+    }
+    // The cron's fallback view when it could not re-read the breaker.
+    const bare = { open: true, open_until: null, reason: null, since: null, status: null };
+    expect(notice(quiet({ model_breaker: bare }))?.kind).toBe("model_paused");
+  });
+
+  it("model breaker: open past its own open_until is still a pause until a probe closes it", () => {
+    const past = { ...MODEL_OPEN, open_until: local(14, 0) };
+    expect(notice(quiet({ model_breaker: past }))?.kind).toBe("model_paused");
+  });
+
+  it("model breaker: never quotes the server's reason or its status code", () => {
+    const n = notice(quiet({ model_breaker: MODEL_OPEN }));
+    expect(n?.text).toBe(MODEL_PAUSED_TEXT);
+    expect(`${n?.text} ${n?.small}`).not.toMatch(/402|OpenRouter|refused/);
+  });
+
+  it("sheet breaker: says when it tries again, in local time", () => {
+    expect(notice(quiet({ sheet_breaker: SHEET_OPEN }))).toEqual({
+      kind: "sheet_paused", tone: "attention", place: "pipe",
+      text: "Google Sheets isn't answering for this sheet right now. We'll try again at 16:00; your mail is queued.",
+      small: null,
+    });
+    const tomorrow = { ...SHEET_OPEN, open_until: new Date(2026, 11, 1, 0, 30).toISOString() };
+    expect(notice(quiet({ sheet_breaker: tomorrow }))?.text).toContain("We'll try again at 00:30 tomorrow;");
+  });
+
+  it("sheet breaker: a retry time missing, unreadable or already passed reads 'shortly'", () => {
+    const shortly = "Google Sheets isn't answering for this sheet right now. We'll try again shortly; your mail is queued.";
+    for (const open_until of [null, "", "garbage", local(15, 0)]) {
+      expect(notice(quiet({ sheet_breaker: { ...SHEET_OPEN, open_until } }))?.text).toBe(shortly);
+    }
+  });
+
+  it("deferred: a quiet note while any poll is postponed, nothing at zero", () => {
+    expect(notice(quiet({ deferred: DEFERRED_ONE }))).toEqual({
+      kind: "deferred", tone: "info", place: "pipe",
+      text: "Catching up — new mail is queued and will be added shortly. Nothing is lost.",
+      small: null,
+    });
+    expect(notice(quiet({ deferred: { ...DEFERRED_ONE, count: 4 } }))?.text).toBe(DEFERRED_TEXT);
+    expect(notice(quiet({ deferred: DEFERRED_NONE }))).toBeNull();
+  });
+
+  it("filtered: information in the Sheet row, never a warning", () => {
+    const n = notice(quiet({ sheet: FILTERED }));
+    expect(n).toEqual({
+      kind: "filtered", tone: "info", place: "sheet",
+      text: "Your Inbox tab has a filter on — that's fine. New mail is still added at the top.",
+      small: null,
+    });
+  });
+
+  it("filtered: never asks the reader to remove the filter, whatever the server's note says", () => {
+    const old = "Show every row (Data > Remove filter, or clear the filter's conditions).";
+    for (const ordering_note of [old, null, undefined, ""]) {
+      const n = notice(quiet({ sheet: { ...FILTERED, ordering_note } }));
+      expect(n?.tone).toBe("info");
+      expect(n?.text).toBe(FILTERED_TEXT);
+      expect(n?.text).not.toMatch(/remove|clear|turn off|warning/i);
+    }
+  });
+
+  it("filtered: is not a state, so the headline and facts read as on a sorted tab", () => {
+    const s = quiet({ sheet: FILTERED });
+    expect(stateOf(s)).toBe("healthy");
+    expect(head(s)).toEqual(head(mk()));
+    expect(facts(s, NOW)).toEqual(facts(mk(), NOW));
+    expect(orderingNotice(s)).toBeNull();
+  });
+
+  it("a blocked sort keeps the server's sentence, amber, in the Sheet row", () => {
+    expect(notice(quiet({ sheet: BLOCKED }))).toEqual({
+      kind: "ordering_blocked", tone: "attention", place: "sheet",
+      text: "A merged cell is in the way.", small: null,
+    });
+  });
+
+  // Everything at once, then take each away in rank order: each step must
+  // surface the next one down, so no two can swap places unseen.
+  it.each<[string, Partial<InboxStatus>, string | null]>([
+    ["all four", { model_breaker: MODEL_OPEN, sheet_breaker: SHEET_OPEN, deferred: DEFERRED_ONE, sheet: FILTERED }, "model_paused"],
+    ["no model breaker", { sheet_breaker: SHEET_OPEN, deferred: DEFERRED_ONE, sheet: FILTERED }, "sheet_paused"],
+    ["no breakers", { deferred: DEFERRED_ONE, sheet: FILTERED }, "deferred"],
+    ["only the filter", { sheet: FILTERED }, "filtered"],
+    ["a blocked sort under a postponed poll", { deferred: DEFERRED_ONE, sheet: BLOCKED }, "deferred"],
+    ["model breaker over a blocked sort", { model_breaker: MODEL_OPEN, sheet: BLOCKED }, "model_paused"],
+    ["sheet breaker over a postponed poll", { sheet_breaker: SHEET_OPEN, deferred: DEFERRED_ONE }, "sheet_paused"],
+    ["nothing", {}, null],
+  ])("priority: %s → %s", (_label, over, want) => {
+    expect(notice(quiet(over))?.kind ?? null).toBe(want);
+  });
+
+  it("shows nothing to a backend that sends none of the fields", () => {
+    const old = JSON.parse(OLD_BODY) as InboxStatus;
+    for (const key of ["model_breaker", "sheet_breaker", "deferred"]) expect(key in old).toBe(false);
+    expect("ordering" in old.sheet).toBe(false);
+    expect(notice(old)).toBeNull();
+    expect(notice(mk())).toBeNull();
+  });
+
+  it("shows nothing when the fields are null, closed, or arrive in a shape it does not know", () => {
+    expect(notice(mk({ model_breaker: null, sheet_breaker: null, deferred: null }))).toBeNull();
+    expect(notice(quiet())).toBeNull();
+    const odd = JSON.parse(OLD_BODY) as Record<string, unknown>;
+    for (const junk of ["open", 1, true, [], {}, { open: "true" }, { open: 1 }, { count: "3" }, { count: Number.NaN }]) {
+      const s = { ...odd, model_breaker: junk, sheet_breaker: junk, deferred: junk } as unknown as InboxStatus;
+      expect(() => notice(s)).not.toThrow();
+      expect(notice(s)).toBeNull();
+    }
+    const unknownOrder = { ...odd, sheet: { ...sheet, ordering: "reordering" } } as unknown as InboxStatus;
+    expect(notice(unknownOrder)).toBeNull();
+  });
+
+  it("is not said while no mail is landing — the headline names the fix then", () => {
+    const loud = { model_breaker: MODEL_OPEN, sheet_breaker: SHEET_OPEN, deferred: DEFERRED_ONE };
+    const off = { connected: false, address: null, connected_at: null };
+    expect(notice(quiet({ ...loud, gmail: off }))).toBeNull();
+    expect(notice(quiet({ ...loud, sheet: { ...FILTERED, check: "not_shared" } }))).toBeNull();
+    expect(notice(quiet({ ...loud, sheet: { ...sheet, id: null } }))).toBeNull();
+    expect(notice(quiet({ ...loud, enabled: false }))).toBeNull();
+  });
+
+  it("is never red: every notice is amber or info, and only the pauses and a blocked sort are amber", () => {
+    const cases: Array<Partial<InboxStatus>> = [
+      { model_breaker: MODEL_OPEN }, { sheet_breaker: SHEET_OPEN }, { deferred: DEFERRED_ONE },
+      { sheet: FILTERED }, { sheet: BLOCKED },
+    ];
+    const tones = cases.map((over) => [notice(quiet(over))?.kind, notice(quiet(over))?.tone]);
+    expect(tones).toEqual([
+      ["model_paused", "attention"], ["sheet_paused", "attention"], ["deferred", "info"],
+      ["filtered", "info"], ["ordering_blocked", "attention"],
+    ]);
+  });
+
+  it("is a notice beside the pipe, never a state of its own", () => {
+    const s = quiet({ model_breaker: MODEL_OPEN, sheet_breaker: SHEET_OPEN, deferred: DEFERRED_ONE });
+    expect(stateOf(s)).toBe("healthy");
+    expect(head(s)).toEqual(head(mk()));
   });
 });
 

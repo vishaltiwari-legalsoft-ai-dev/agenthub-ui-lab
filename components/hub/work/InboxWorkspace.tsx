@@ -27,7 +27,7 @@ import { Blank, Oops, PageHead, RuleHead, Wait } from "../ui";
 import { workspaceBySlug } from "../workspaces";
 import {
   GOOGLE_PERMISSIONS_URL, INBOX_POLL_MS, NO_RETURN, disconnectNotice, facts, hasRead, headline,
-  isConnected, isSheetOk, orderingNotice, readReturn, recheckHelps, sheetCheckSentence,
+  inboxNotice, isConnected, isSheetOk, readReturn, recheckHelps, sheetCheckSentence,
   sheetCheckShort, stateOf, stripReturn, trimStop,
   type ReturnFlags, type Statement,
 } from "./inbox";
@@ -279,16 +279,27 @@ export function InboxWorkspace() {
   // and a named sheet with no check yet still gets its sentence.
   const sheetSentence = refErr
     ?? (sheetNamed || data.sheet.check !== null ? sheetCheckSentence(data.sheet.check, serviceAccount) : null);
-  // The server's sentence about the Inbox tab's row order, or null — which is
-  // every payload from a backend that does not send the fields.
-  const orderNote = orderingNotice(data);
+  // At most one notice: a pause, a postponed poll, or the Inbox tab's order.
+  // Null for every payload from a backend that does not send the fields.
+  const notice = inboxNotice(data);
+  const pipeNotice = notice?.place === "pipe" ? notice : null;
+  const sheetNotice = notice?.place === "sheet" ? notice : null;
 
   const checking = status.phase === "loading";
   const at = clock(data.generated_at);
 
   return (
     <div className="inbox">
-      <PageHead statement={<StatementText s={head.statement} />} lede={lede} />
+      <PageHead
+        statement={<StatementText s={head.statement} />}
+        lede={lede}
+        note={pipeNotice && (
+          <div className={`pnote is-${pipeNotice.tone}`} role="status">
+            <p>{pipeNotice.text}</p>
+            {pipeNotice.small && <small>{pipeNotice.small}</small>}
+          </div>
+        )}
+      />
 
       <section className="band">
         <RuleHead
@@ -341,7 +352,9 @@ export function InboxWorkspace() {
                   columns are set up for you.
                 </span>
               )}
-              {orderNote && <span className="onote" role="status">{orderNote}</span>}
+              {sheetNotice && (
+                <span className={`onote is-${sheetNotice.tone}`} role="status">{sheetNotice.text}</span>
+              )}
               {!sheetOk && (
                 <div className="sa">
                   <code>{serviceAccount}</code>
