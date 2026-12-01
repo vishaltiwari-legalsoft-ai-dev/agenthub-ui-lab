@@ -607,10 +607,111 @@ describe("inboxNotice", () => {
     ]);
   });
 
-  it("is a notice beside the pipe, never a state of its own", () => {
-    const s = quiet({ model_breaker: MODEL_OPEN, sheet_breaker: SHEET_OPEN, deferred: DEFERRED_ONE });
+  it("the Sheets pause and a postponed poll are notices only, never a state of their own", () => {
+    // The model breaker is the one that also moves the headline (`paused`).
+    const s = quiet({ sheet_breaker: SHEET_OPEN, deferred: DEFERRED_ONE });
     expect(stateOf(s)).toBe("healthy");
     expect(head(s)).toEqual(head(mk()));
+  });
+});
+
+/* --------------------------------------------------------------- paused -- */
+/* Coordinator decision 2026-12-01, the owner's standing rule that red is only
+ * for true alarms: while the global model breaker is open, the headline says
+ * "Paused — mail is queued" with an amber dot, never "The last read failed"
+ * and never the red dot. A real per-user failure (Gmail revoked, a sheet that
+ * cannot be written to, or a read that failed before the pause began) keeps
+ * its existing treatment. */
+
+describe("paused by the model breaker", () => {
+  const SINCE = before(10);
+  const BREAKER = { open: true, open_until: after(20), since: SINCE, status: 402, reason: "OpenRouter refused the a12 account: HTTP 402." };
+  /** The fire that tripped the breaker: stamped with the pause's own start. */
+  const TRIPPED = { at: SINCE, ok: false, messages_read: 0, error: "OpenRouter refused the a12 account: HTTP 402. Every inbox is paused." };
+  const paused = (over: Partial<InboxStatus> = {}) => mk({ model_breaker: BREAKER, last_poll: TRIPPED, ...over });
+  const allText = (s: InboxStatus) => {
+    const h = head(s);
+    return [h.sub, h.statement.pre, h.statement.strong, h.statement.post, h.lede].join(" ");
+  };
+
+  it("breaker open plus last_poll.ok=false: the paused headline, and no red anywhere", () => {
+    const s = paused();
+    expect(stateOf(s)).toBe("paused");
+    const h = head(s);
+    expect(h.sub).toBe("paused · mail is queued");
+    expect(text(s)).toBe("Paused — mail is queued.");
+    expect(h.statement.strong).toBe("Paused");
+    expect(h.lede).toBe("Nothing to do on your side: reading resumes on its own, and nothing already in the sheet is affected.");
+    expect(allText(s)).not.toMatch(/fail/i);
+    const f = facts(s, NOW);
+    expect(f[0]).toEqual({ label: "Last read", value: "10 minutes ago · 0 messages", tone: "paused" });
+    expect(f.some((x) => x.tone === "failed")).toBe(false);
+    // The notice under it is the amber one, not a second alarm.
+    expect(inboxNotice(s, NOW)?.kind).toBe("model_paused");
+    expect(inboxNotice(s, NOW)?.tone).toBe("attention");
+  });
+
+  it("a failure stamped after the pause began, or with no time, is still the breaker's", () => {
+    expect(stateOf(paused({ last_poll: { ...TRIPPED, at: before(4) } }))).toBe("paused");
+    expect(stateOf(paused({ last_poll: { ...TRIPPED, at: null } }))).toBe("paused");
+    // No start time on record (or one it cannot read): read as the breaker's.
+    expect(stateOf(paused({ model_breaker: { ...BREAKER, since: null } }))).toBe("paused");
+    expect(stateOf(paused({ model_breaker: { ...BREAKER, since: "garbage" } }))).toBe("paused");
+  });
+
+  it("an inbox whose own fire was skipped by the breaker shows paused, with the amber dot", () => {
+    // Fires are skipped while it is open, so the last read on record is the
+    // good one from before it.
+    const s = mk({ model_breaker: BREAKER });
+    expect(stateOf(s)).toBe("paused");
+    expect(text(s)).toBe("Paused — mail is queued.");
+    expect(facts(s, NOW)[0].tone).toBe("paused");
+  });
+
+  it("outranks a running backfill and a first read still due", () => {
+    expect(stateOf(mk({ model_breaker: BREAKER, backfill: { state: "running", done: 400, total: 1240 } }))).toBe("paused");
+    expect(stateOf(mk({
+      model_breaker: BREAKER,
+      backfill: { state: "not_started", done: 0, total: null },
+      last_poll: { at: null, ok: null, messages_read: null, error: null },
+    }))).toBe("paused");
+  });
+
+  it("a read that failed before the pause began is this inbox's own, and keeps its red", () => {
+    const own = { at: before(30), ok: false, messages_read: 0, error: "Google Sheets could not be reached." };
+    const s = paused({ last_poll: own });
+    expect(stateOf(s)).toBe("read_failed");
+    expect(text(s)).toBe("The last read failed 30 minutes ago. It tries again in 2 minutes.");
+    expect(facts(s, NOW)[0].tone).toBe("failed");
+  });
+
+  it("a revoked grant or an unwritable sheet keeps its own treatment", () => {
+    // A revoke sets `connected: false` on the server.
+    const revoked = paused({ gmail: { connected: false, address: EMAIL, connected_at: null } });
+    expect(stateOf(revoked)).toBe("first_run");
+    expect(stateOf(revoked, { afterDisconnect: true })).toBe("disconnected");
+    expect(facts(revoked, NOW)[0].tone).toBe("failed");
+    const unwritable = paused({ sheet: { ...mk().sheet, check: "not_shared" } });
+    expect(stateOf(unwritable)).toBe("sheet_bad");
+    expect(head(unwritable).statement.strong).toBe("can't be written to");
+    expect(stateOf(paused({ sheet: { ...mk().sheet, check: "not_yours" } }))).toBe("sheet_bad");
+    expect(stateOf(paused({ enabled: false }))).toBe("off");
+  });
+
+  it("a closed breaker, or a backend that sends none, leaves a failed read as it was", () => {
+    const closed = { open: false, open_until: null, reason: null, since: null, status: null };
+    for (const model_breaker of [closed, null, undefined]) {
+      const s = mk({ model_breaker, last_poll: TRIPPED });
+      expect(stateOf(s)).toBe("read_failed");
+      expect(facts(s, NOW)[0].tone).toBe("failed");
+    }
+    const old = JSON.parse(JSON.stringify(mk({ last_poll: TRIPPED }))) as InboxStatus;
+    expect("model_breaker" in old).toBe(false);
+    expect(stateOf(old)).toBe("read_failed");
+    for (const junk of ["open", 1, { open: "true" }, { open: 1 }]) {
+      const s = { ...old, model_breaker: junk } as unknown as InboxStatus;
+      expect(stateOf(s)).toBe("read_failed");
+    }
   });
 });
 

@@ -45,6 +45,10 @@ export type InboxState =
   | "no_sheet"
   /** A sheet is named but the last check found it cannot be written to. */
   | "sheet_bad"
+  /** Set up, and the global model breaker is holding every inbox: the AI
+   *  service refused the agent's account. Not this inbox's failure, so it is
+   *  never said in red (see `modelPaused`). */
+  | "paused"
   /** Set up, but the last read failed. */
   | "read_failed"
   /** Set up, reading the last 90 days. */
@@ -58,6 +62,9 @@ export function stateOf(s: InboxStatus, opts: { afterDisconnect?: boolean } = {}
   if (!s.gmail.connected) return opts.afterDisconnect ? "disconnected" : "first_run";
   if (!s.sheet.id) return "no_sheet";
   if (s.sheet.check !== "ok") return "sheet_bad";
+  // The global pause outranks everything below it: while it holds, nothing is
+  // read for anyone, and a read it failed is not this inbox's to fix.
+  if (modelPaused(s)) return "paused";
   // A failed read outranks a running backfill: the backfill is what is being
   // interrupted, and the failure is the thing to fix.
   if (s.last_poll.ok === false) return "read_failed";
@@ -68,6 +75,30 @@ export function stateOf(s: InboxStatus, opts: { afterDisconnect?: boolean } = {}
 
 export const isConnected = (s: InboxStatus): boolean => s.gmail.connected;
 export const isSheetOk = (s: InboxStatus): boolean => s.sheet.id !== null && s.sheet.check === "ok";
+
+/** Whether the global model breaker is what is holding this inbox. OWNER
+ *  RULE: red is only for true alarms, and a pause on the agent's own AI
+ *  account is not this reader's failure.
+ *
+ *  Only while mail would otherwise land (Gmail connected, sheet writable):
+ *  a revoked grant or an unwritable sheet is this inbox's own problem and
+ *  keeps its own treatment. A failed last read counts as the breaker's when
+ *  it happened at or after the pause began — the fire that tripped it is
+ *  stamped with the very moment the pause starts, and every fire after is
+ *  skipped without writing a read. A failure from before the pause is this
+ *  inbox's own and keeps its red. With either time missing or unreadable,
+ *  the failure is read as the breaker's. A backend that sends no
+ *  `model_breaker` is never paused. */
+export function modelPaused(s: InboxStatus): boolean {
+  const breaker = s.model_breaker;
+  if (breaker?.open !== true) return false;
+  if (!s.enabled || !isConnected(s) || !isSheetOk(s)) return false;
+  if (s.last_poll.ok !== false) return true;
+  const since = typeof breaker.since === "string" ? Date.parse(breaker.since) : Number.NaN;
+  const at = typeof s.last_poll.at === "string" ? Date.parse(s.last_poll.at) : Number.NaN;
+  if (Number.isNaN(since) || Number.isNaN(at)) return true;
+  return at >= since;
+}
 
 /* ---------------------------------------------------------------- sheet -- */
 
@@ -334,6 +365,15 @@ export function headline(
       };
     }
 
+    case "paused":
+      // The notice under this says why, in full; the head only says what is
+      // true for the reader, and that there is nothing for them to do.
+      return {
+        sub: "paused · mail is queued",
+        statement: { pre: "", strong: "Paused", post: " — mail is queued." },
+        lede: "Nothing to do on your side: reading resumes on its own, and nothing already in the sheet is affected.",
+      };
+
     case "read_failed": {
       const when = s.last_poll.at ? ago(s.last_poll.at, now) : "";
       const again = s.next_poll_at ? until(s.next_poll_at, now) : "on the next read";
@@ -397,8 +437,9 @@ export function headline(
 export interface Fact {
   label: string;
   value: string;
-  /** The `st` dot beside the value, for the one fact that has an outcome. */
-  tone?: "done" | "failed";
+  /** The `st` dot beside the value, for the one fact that has an outcome.
+   *  `paused` is the amber of the model breaker, never the red of `failed`. */
+  tone?: "done" | "failed" | "paused";
 }
 
 /** The four figures under "What it has done". Only meaningful once something
@@ -413,7 +454,10 @@ export function facts(s: InboxStatus, now = new Date()): Fact[] {
     {
       label: "Last read",
       value: last,
-      tone: s.last_poll.ok === true ? "done" : s.last_poll.ok === false ? "failed" : undefined,
+      // While paused the dot answers "is reading working right now" in amber,
+      // whatever the last read's own outcome was.
+      tone: modelPaused(s) ? "paused"
+        : s.last_poll.ok === true ? "done" : s.last_poll.ok === false ? "failed" : undefined,
     },
     { label: "Rows written, last 24 h", value: n(s.rows_24h) },
     { label: "Marked needs review", value: n(s.needs_review) },
